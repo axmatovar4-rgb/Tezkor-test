@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import os
+import random
 import sqlite3
 import threading
 import time
@@ -189,7 +190,6 @@ def mode_keyboard(quiz_id: int) -> InlineKeyboardMarkup:
 
 
 def time_keyboard(context: str, entity_id: int, include_no_time: bool) -> InlineKeyboardMarkup:
-    # context: "duel" yoki "solo"
     seconds_list = [10, 15, 30, 40, 50, 60]
     rows = []
     for i in range(0, len(seconds_list), 3):
@@ -223,7 +223,6 @@ def time_keyboard(context: str, entity_id: int, include_no_time: bool) -> Inline
 
 
 def question_keyboard(kind: str, run_id: int, q_idx: int, options: list[str]) -> InlineKeyboardMarkup:
-    # kind: "solo", "duel_c" (creator), "duel_o" (opponent)
     letters = ["A", "B", "C", "D"]
     rows = []
     for idx, opt in enumerate(options[:4]):
@@ -300,23 +299,30 @@ def extract_text_from_bytes(filename: str, data: bytes) -> str:
     return f"Fayl: {filename} ({len(data)} bayt)"
 
 
+def _shuffle_question_options(q_text: str, options: list[str], answer_idx: int) -> dict:
+    items = [(opt, idx == answer_idx) for idx, opt in enumerate(options[:4])]
+    random.shuffle(items)
+    shuffled_options = [text for text, _ in items]
+    new_answer = next(idx for idx, (_, is_ok) in enumerate(items) if is_ok)
+    return {
+        "q": q_text.strip(),
+        "options": shuffled_options,
+        "answer": new_answer,
+    }
+
+
 def _fallback_questions(content: str, count: int = 5) -> list[dict]:
     lines = [ln.strip() for ln in content.splitlines() if len(ln.strip()) > 15]
     qs = []
     for i in range(count):
         snippet = lines[i % len(lines)][:120] if lines else "Berilgan mavzu asosiy qoidasi"
-        qs.append(
-            {
-                "q": f"{i + 1}-savol: «{snippet}» bo‘yicha to‘g‘ri fikrni toping.",
-                "options": [
-                    "Asosiy mazmun to‘g‘ri aks ettirilgan",
-                    "Matnga zid ma’lumot",
-                    "Faqat taxminiy xulosa",
-                    "Hech qaysi javob mos emas",
-                ],
-                "answer": 0,
-            }
-        )
+        raw_opts = [
+            "Asosiy mazmun to‘g‘ri aks ettirilgan",
+            "Matnga zid ma’lumot",
+            "Faqat taxminiy xulosa",
+            "Hech qaysi javob mos emas",
+        ]
+        qs.append(_shuffle_question_options(f"{i + 1}-savol: «{snippet}» bo‘yicha to‘g‘ri fikrni toping.", raw_opts, 0))
     return qs
 
 
@@ -361,13 +367,8 @@ Material:
                 and isinstance(ans, int)
                 and 0 <= ans <= 3
             ):
-                valid.append(
-                    {
-                        "q": q_text.strip(),
-                        "options": [str(o).strip() for o in opts],
-                        "answer": ans,
-                    }
-                )
+                clean_opts = [str(o).strip() for o in opts]
+                valid.append(_shuffle_question_options(q_text, clean_opts, ans))
         if valid:
             return valid[:10]
     except Exception as e:
@@ -649,7 +650,6 @@ async def send_question(user_id: int, kind: str, run_id: int, q_idx: int):
         asyncio.create_task(_question_timeout(user_id, kind, run_id, q_idx, msg.message_id, time_limit))
 
 
-# Xotiradagi javob holati (takroriy bosilish va timeout’ni boshqarish uchun)
 answered_tracker: set[tuple[str, int, int]] = set()
 run_scores: dict[tuple[str, int], int] = {}
 run_start_ts: dict[tuple[str, int], float] = {}
@@ -750,7 +750,6 @@ async def _advance_after_answer(user_id: int, kind: str, run_id: int, q_idx: int
         )
         return
 
-    # Duel natijalari
     if kind == "duel_c":
         db_exec(
             "UPDATE duels SET creator_score = ?, creator_time = ? WHERE id = ?",
@@ -783,7 +782,6 @@ async def _advance_after_answer(user_id: int, kind: str, run_id: int, q_idx: int
         )
         return
 
-    # Ikkala ishtirokchi ham tugatdi -> 1-o'rin va 2-o'rin
     participants = [
         (c_id, c_score, c_time or 9999.0),
         (o_id, o_score, o_time or 9999.0),
