@@ -23,11 +23,13 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 DB_PATH = os.environ.get("DB_PATH", "quiz_duel.db")
 
+CHANNEL_ID_RAW = os.environ.get("REQUIRED_CHANNEL_ID", "5690919505").strip()
+CHANNEL_URL = os.environ.get("REQUIRED_CHANNEL_URL", "https://t.me/+52y1_iiF6rU0YzAy").strip()
+
 bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Render Web Service uchun Flask uptime server
 app = Flask(__name__)
 
 
@@ -41,7 +43,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 
-# --- Bazani tayyorlash ---
+# --- Baza ---
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -54,7 +56,7 @@ def init_db():
             state TEXT DEFAULT 'idle',
             draft_quiz_id INTEGER,
             draft_duel_id INTEGER,
-            active_session_id INTEGER
+            pending_start_arg TEXT
         )
         """
     )
@@ -147,12 +149,11 @@ def find_user_by_ref(ref: str) -> tuple[int, str | None, str | None] | None:
         return (int(cleaned), None, f"ID {cleaned}")
 
     uname = cleaned.lstrip("@").lower()
-    row = db_exec(
+    return db_exec(
         "SELECT user_id, username, full_name FROM users WHERE username = ?",
         (uname,),
         fetchone=True,
     )
-    return row
 
 
 def user_label(user_id: int) -> str:
@@ -167,6 +168,58 @@ def user_label(user_id: int) -> str:
             return f"{name or 'Foydalanuvchi'} (@{uname})"
         return name or f"ID:{user_id}"
     return f"ID:{user_id}"
+
+
+# --- Majburiy obuna ---
+def _channel_chat_id() -> int | str | None:
+    if not CHANNEL_ID_RAW:
+        return None
+    cleaned = CHANNEL_ID_RAW.strip()
+    if cleaned.startswith("@"):
+        return cleaned
+    if cleaned.isdigit():
+        return int(f"-100{cleaned}")
+    if cleaned.lstrip("-").isdigit():
+        return int(cleaned)
+    return f"@{cleaned}"
+
+
+async def is_subscribed(user_id: int) -> bool:
+    chat_id = _channel_chat_id()
+    if chat_id is None:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        return member.status in {"member", "administrator", "creator"}
+    except Exception as e:
+        print("SUB CHECK ERROR:", repr(e), flush=True)
+        return False
+
+
+def subscribe_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    if CHANNEL_URL:
+        rows.append([InlineKeyboardButton(text="📢 Kanalga a’zo bo‘lish", url=CHANNEL_URL)])
+    rows.append([InlineKeyboardButton(text="✅ A’zo bo‘ldim", callback_data="check_sub")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def require_subscription(event: types.Message | types.CallbackQuery) -> bool:
+    user_id = event.from_user.id
+    if await is_subscribed(user_id):
+        return True
+
+    text = (
+        "Botdan foydalanish uchun avval bizning yangiliklar kanalimizga a’zo bo‘ling:\n"
+        f"👉 {CHANNEL_URL}\n\n"
+        "A’zo bo‘lgach, <b>«A’zo bo‘ldim»</b> tugmasini bosing."
+    )
+    if isinstance(event, types.Message):
+        await event.answer(text, parse_mode="HTML", reply_markup=subscribe_keyboard())
+    else:
+        await event.message.answer(text, parse_mode="HTML", reply_markup=subscribe_keyboard())
+        await event.answer()
+    return False
 
 
 # --- Klaviaturalar ---
@@ -193,15 +246,15 @@ def time_keyboard(context: str, entity_id: int, include_no_time: bool) -> Inline
     seconds_list = [10, 15, 30, 40, 50, 60]
     rows = []
     for i in range(0, len(seconds_list), 3):
-        row = [
-            InlineKeyboardButton(
-                text=f"⏱ {s} sek",
-                callback_data=f"time:{context}:{entity_id}:{s}",
-            )
-            for s in seconds_list[i : i + 3]
-        ]
-        rows.append(row)
-
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"⏱ {s} sek",
+                    callback_data=f"time:{context}:{entity_id}:{s}",
+                )
+                for s in seconds_list[i : i + 3]
+            ]
+        )
     rows.append(
         [
             InlineKeyboardButton(
@@ -237,7 +290,7 @@ def question_keyboard(kind: str, run_id: int, q_idx: int, options: list[str]) ->
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# --- Matn / Fayl / Rasm ajratish ---
+# --- Gemini & Fayllar ---
 def _call_gemini_with_retry(payload, retries: int = 3) -> str:
     last_err = None
     for attempt in range(retries):
@@ -302,12 +355,10 @@ def extract_text_from_bytes(filename: str, data: bytes) -> str:
 def _shuffle_question_options(q_text: str, options: list[str], answer_idx: int) -> dict:
     items = [(opt, idx == answer_idx) for idx, opt in enumerate(options[:4])]
     random.shuffle(items)
-    shuffled_options = [text for text, _ in items]
-    new_answer = next(idx for idx, (_, is_ok) in enumerate(items) if is_ok)
     return {
         "q": q_text.strip(),
-        "options": shuffled_options,
-        "answer": new_answer,
+        "options": [text for text, _ in items],
+        "answer": next(idx for idx, (_, is_ok) in enumerate(items) if is_ok),
     }
 
 
@@ -367,61 +418,96 @@ Material:
                 and isinstance(ans, int)
                 and 0 <= ans <= 3
             ):
-                clean_opts = [str(o).strip() for o in opts]
-                valid.append(_shuffle_question_options(q_text, clean_opts, ans))
+                valid.append(_shuffle_question_options(q_text, [str(o).strip() for o in opts], ans))
         if valid:
             return valid[:10]
     except Exception as e:
         print("QUIZ GEN ERROR:", repr(e), flush=True)
-
     return _fallback_questions(trimmed, count=count)
 
 
-# --- Start va material qabul qilish ---
-@dp.message(CommandStart())
-async def cmd_start(message: types.Message):
-    register_user(message.from_user)
-    args = (message.text or "").split(maxsplit=1)
-
-    if len(args) == 2 and args[1].startswith("duel_"):
+# --- Start & Duel Deep-link ---
+async def _continue_start(user_id: int, start_arg: str | None):
+    if start_arg and start_arg.startswith("duel_"):
         try:
-            duel_id = int(args[1].replace("duel_", "", 1))
+            duel_id = int(start_arg.replace("duel_", "", 1))
         except ValueError:
             duel_id = None
-
         if duel_id:
             row = db_exec(
-                "SELECT quiz_id, creator_id, opponent_id, time_limit, status FROM duels WHERE id = ?",
+                "SELECT quiz_id, creator_id, opponent_id, time_limit FROM duels WHERE id = ?",
                 (duel_id,),
                 fetchone=True,
             )
             if row:
-                quiz_id, creator_id, opponent_id, time_limit, status = row
-                if opponent_id is None or opponent_id == message.from_user.id:
+                quiz_id, creator_id, opponent_id, time_limit = row
+                if opponent_id is None or opponent_id == user_id:
                     db_exec(
                         "UPDATE duels SET opponent_id = ?, status = 'ready' WHERE id = ?",
-                        (message.from_user.id, duel_id),
+                        (user_id, duel_id),
                     )
-                    await message.answer(
+                    await bot.send_message(
+                        user_id,
                         f"⚔️ Siz <b>{user_label(creator_id)}</b> bilan duelga ulandingiz!\n"
                         f"Har bir savolga vaqt: <b>{time_limit} soniya</b>.\n"
                         f"Testni boshlaymiz!",
                         parse_mode="HTML",
                     )
-                    await send_question(message.from_user.id, "duel_o", duel_id, 0)
+                    await send_question(user_id, "duel_o", duel_id, 0)
                     return
 
-    db_exec(
-        "UPDATE users SET state = 'waiting_material' WHERE user_id = ?",
-        (message.from_user.id,),
-    )
-    await message.answer(
+    db_exec("UPDATE users SET state = 'waiting_material' WHERE user_id = ?", (user_id,))
+    await bot.send_message(
+        user_id,
         "Assalomu alaykum! 🎯\n\n"
         "Test rasmini, faylini (PDF, DOCX, XLSX, TXT, JSON, MD), matnini yoki boshqa materialni yuboring — "
-        "men undan darhol test tayyorlab beraman."
+        "men undan darhol test tayyorlab beraman.",
     )
 
 
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message):
+    register_user(message.from_user)
+    args = (message.text or "").split(maxsplit=1)
+    start_arg = args[1].strip() if len(args) == 2 else None
+
+    if not await is_subscribed(message.from_user.id):
+        db_exec(
+            "UPDATE users SET pending_start_arg = ? WHERE user_id = ?",
+            (start_arg, message.from_user.id),
+        )
+        await require_subscription(message)
+        return
+
+    db_exec("UPDATE users SET pending_start_arg = NULL WHERE user_id = ?", (message.from_user.id,))
+    await _continue_start(message.from_user.id, start_arg)
+
+
+@dp.callback_query(F.data == "check_sub")
+async def cb_check_sub(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    register_user(callback.from_user)
+    if not await is_subscribed(user_id):
+        await callback.answer("Hali kanalga a’zo bo‘lmagansiz!", show_alert=True)
+        return
+
+    row = db_exec(
+        "SELECT pending_start_arg FROM users WHERE user_id = ?",
+        (user_id,),
+        fetchone=True,
+    )
+    pending_arg = row[0] if row else None
+    db_exec("UPDATE users SET pending_start_arg = NULL WHERE user_id = ?", (user_id,))
+
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await callback.answer("Obuna tasdiqlandi!")
+    await _continue_start(user_id, pending_arg)
+
+
+# --- Material qabul qilish ---
 async def handle_material_and_ask_mode(message: types.Message, source_name: str, content: str):
     register_user(message.from_user)
     wait_msg = await message.answer("⏳ Material qabul qilindi, test savollari tayyorlanmoqda...")
@@ -451,6 +537,8 @@ async def handle_material_and_ask_mode(message: types.Message, source_name: str,
 
 @dp.message(F.photo)
 async def on_photo(message: types.Message):
+    if not await require_subscription(message):
+        return
     photo = message.photo[-1]
     buf = io.BytesIO()
     await bot.download(photo, destination=buf)
@@ -460,6 +548,8 @@ async def on_photo(message: types.Message):
 
 @dp.message(F.document)
 async def on_document(message: types.Message):
+    if not await require_subscription(message):
+        return
     doc = message.document
     buf = io.BytesIO()
     await bot.download(doc, destination=buf)
@@ -474,6 +564,8 @@ async def on_document(message: types.Message):
 
 @dp.message(F.video | F.audio | F.voice | F.video_note | F.animation)
 async def on_media(message: types.Message):
+    if not await require_subscription(message):
+        return
     media = (
         message.video
         or message.audio
@@ -483,12 +575,13 @@ async def on_media(message: types.Message):
     )
     name = getattr(media, "file_name", None) or f"{message.content_type}.bin"
     size = getattr(media, "file_size", 0) or 0
-    info = f"Media turi: {message.content_type}, nomi: {name}, hajmi: {size} bayt"
-    await handle_material_and_ask_mode(message, name, info)
+    await handle_material_and_ask_mode(message, name, f"Media: {message.content_type}, {name}, {size} bayt")
 
 
 @dp.message(F.text)
 async def on_text(message: types.Message):
+    if not await require_subscription(message):
+        return
     user_id = message.from_user.id
     register_user(message.from_user)
     row = db_exec("SELECT state, draft_quiz_id FROM users WHERE user_id = ?", (user_id,), fetchone=True)
@@ -502,7 +595,6 @@ async def on_text(message: types.Message):
                 "Bu @username yoki ID bo‘yicha foydalanuvchi topilmadi. Qayta yuboring (masalan: @username yoki 123456789):"
             )
             return
-
         opponent_id, _, _ = target
         if opponent_id == user_id:
             await message.answer("O‘zingiz bilan duel qilib bo‘lmaydi. Boshqa do‘stingizning @username yoki ID’sini kiriting:")
@@ -530,9 +622,11 @@ async def on_text(message: types.Message):
     await handle_material_and_ask_mode(message, "matn.txt", message.text)
 
 
-# --- Rejim va vaqt tanlash ---
+# --- Rejim & Vaqt ---
 @dp.callback_query(F.data.startswith("mode:"))
 async def cb_mode(callback: types.CallbackQuery):
+    if not await require_subscription(callback):
+        return
     _, mode, quiz_id_str = callback.data.split(":")
     quiz_id = int(quiz_id_str)
     user_id = callback.from_user.id
@@ -543,8 +637,8 @@ async def cb_mode(callback: types.CallbackQuery):
             (quiz_id, user_id),
         )
         await callback.message.answer(
-            "👥 Do‘stingizning <b>@username</b> yoki <b>ID</b> raqamini yuboring (nimani xohlasangiz shuni):"
-            "\n<i>Eslatma: agar do‘stingiz hali botga kirmagan bo‘lsa, u /start bosishi kerak.</i>",
+            "👥 Do‘stingizning <b>@username</b> yoki <b>ID</b> raqamini yuboring:\n"
+            "<i>Eslatma: do‘stingiz avval botga /start bosgan bo‘lishi kerak.</i>",
             parse_mode="HTML",
         )
     else:
@@ -563,6 +657,8 @@ async def cb_mode(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("time:"))
 async def cb_time(callback: types.CallbackQuery):
+    if not await require_subscription(callback):
+        return
     _, context, entity_id_str, sec_str = callback.data.split(":")
     entity_id = int(entity_id_str)
     seconds = int(sec_str)
@@ -573,9 +669,8 @@ async def cb_time(callback: types.CallbackQuery):
             "UPDATE solo_runs SET time_limit = ?, started_at = ? WHERE id = ? AND user_id = ?",
             (seconds, int(time.time()), entity_id, user_id),
         )
-        db_exec("UPDATE users SET state = 'playing_solo' WHERE user_id = ?", (user_id,))
         await callback.message.answer(
-            f"🚀 Test boshlandi! " + (f"Har bir savolga <b>{seconds} soniya</b>." if seconds > 0 else "Vaqt cheklovisiz."),
+            "🚀 Test boshlandi! " + (f"Har bir savolga <b>{seconds} soniya</b>." if seconds > 0 else "Vaqt cheklovisiz."),
             parse_mode="HTML",
         )
         await send_question(user_id, "solo", entity_id, 0)
@@ -588,7 +683,7 @@ async def cb_time(callback: types.CallbackQuery):
         if not row:
             await callback.answer("Duel topilmadi.", show_alert=True)
             return
-        quiz_id, creator_id, opponent_id = row
+        _, creator_id, opponent_id = row
         db_exec(
             "UPDATE duels SET time_limit = ?, status = 'in_progress' WHERE id = ?",
             (seconds, entity_id),
@@ -597,8 +692,7 @@ async def cb_time(callback: types.CallbackQuery):
         invite_link = f"https://t.me/{bot_info.username}?start=duel_{entity_id}"
 
         await callback.message.answer(
-            f"⚔️ Duel vaqti: <b>{seconds} soniya</b> (har bir savolga).\n"
-            f"Sizning testingiz boshlandi!",
+            f"⚔️ Duel vaqti: <b>{seconds} soniya</b> (har bir savolga).\nSizning testingiz boshlandi!",
             parse_mode="HTML",
         )
         await send_question(creator_id, "duel_c", entity_id, 0)
@@ -616,11 +710,15 @@ async def cb_time(callback: types.CallbackQuery):
                 await callback.message.answer(
                     f"Do‘stingizga to‘g‘ridan-to‘g‘ri yozib bo‘lmadi. Unga shu havolani yuboring:\n{invite_link}"
                 )
-
     await callback.answer()
 
 
-# --- Savol yuborish va javoblarni tekshirish ---
+# --- Savollar & Natijalar ---
+answered_tracker: set[tuple[str, int, int]] = set()
+run_scores: dict[tuple[str, int], int] = {}
+run_start_ts: dict[tuple[str, int], float] = {}
+
+
 async def send_question(user_id: int, kind: str, run_id: int, q_idx: int):
     if kind == "solo":
         row = db_exec("SELECT quiz_id, time_limit FROM solo_runs WHERE id = ?", (run_id,), fetchone=True)
@@ -637,22 +735,14 @@ async def send_question(user_id: int, kind: str, run_id: int, q_idx: int):
 
     q = questions[q_idx]
     timer_note = f" | ⏱ {time_limit}s" if time_limit > 0 else ""
-    text = f"<b>Savol {q_idx + 1}/{len(questions)}</b>{timer_note}\n\n{q['q']}"
-
     msg = await bot.send_message(
         user_id,
-        text,
+        f"<b>Savol {q_idx + 1}/{len(questions)}</b>{timer_note}\n\n{q['q']}",
         parse_mode="HTML",
         reply_markup=question_keyboard(kind, run_id, q_idx, q["options"]),
     )
-
     if time_limit > 0:
         asyncio.create_task(_question_timeout(user_id, kind, run_id, q_idx, msg.message_id, time_limit))
-
-
-answered_tracker: set[tuple[str, int, int]] = set()
-run_scores: dict[tuple[str, int], int] = {}
-run_start_ts: dict[tuple[str, int], float] = {}
 
 
 async def _question_timeout(user_id: int, kind: str, run_id: int, q_idx: int, message_id: int, seconds: int):
@@ -672,14 +762,12 @@ async def _question_timeout(user_id: int, kind: str, run_id: int, q_idx: int, me
 @dp.callback_query(F.data.startswith("ans:"))
 async def cb_answer(callback: types.CallbackQuery):
     _, kind, run_id_str, q_idx_str, opt_idx_str = callback.data.split(":")
-    run_id = int(run_id_str)
-    q_idx = int(q_idx_str)
-    opt_idx = int(opt_idx_str)
+    run_id, q_idx, opt_idx = int(run_id_str), int(q_idx_str), int(opt_idx_str)
     user_id = callback.from_user.id
 
     key = (kind, run_id, q_idx)
     if key in answered_tracker:
-        await callback.answer("Bu savol yakunlangan.", show_alert=False)
+        await callback.answer("Bu savol yakunlangan.")
         return
     answered_tracker.add(key)
 
@@ -687,14 +775,13 @@ async def cb_answer(callback: types.CallbackQuery):
     if run_key not in run_start_ts:
         run_start_ts[run_key] = time.monotonic()
 
-    if kind == "solo":
-        row = db_exec("SELECT quiz_id FROM solo_runs WHERE id = ?", (run_id,), fetchone=True)
-    else:
-        row = db_exec("SELECT quiz_id FROM duels WHERE id = ?", (run_id,), fetchone=True)
-
+    row = db_exec(
+        "SELECT quiz_id FROM solo_runs WHERE id = ?" if kind == "solo" else "SELECT quiz_id FROM duels WHERE id = ?",
+        (run_id,),
+        fetchone=True,
+    )
     q_row = db_exec("SELECT questions_json FROM quizzes WHERE id = ?", (row[0],), fetchone=True)
-    questions = json.loads(q_row[0])
-    q = questions[q_idx]
+    q = json.loads(q_row[0])[q_idx]
 
     is_correct = opt_idx == q["answer"]
     if is_correct:
@@ -715,13 +802,13 @@ async def cb_answer(callback: types.CallbackQuery):
 
 
 async def _advance_after_answer(user_id: int, kind: str, run_id: int, q_idx: int):
-    if kind == "solo":
-        row = db_exec("SELECT quiz_id FROM solo_runs WHERE id = ?", (run_id,), fetchone=True)
-    else:
-        row = db_exec("SELECT quiz_id FROM duels WHERE id = ?", (run_id,), fetchone=True)
+    row = db_exec(
+        "SELECT quiz_id FROM solo_runs WHERE id = ?" if kind == "solo" else "SELECT quiz_id FROM duels WHERE id = ?",
+        (run_id,),
+        fetchone=True,
+    )
     if not row:
         return
-
     q_row = db_exec("SELECT questions_json FROM quizzes WHERE id = ?", (row[0],), fetchone=True)
     questions = json.loads(q_row[0])
     next_idx = q_idx + 1
@@ -742,68 +829,49 @@ async def _advance_after_answer(user_id: int, kind: str, run_id: int, q_idx: int
         )
         await bot.send_message(
             user_id,
-            f"🏁 <b>Test yakunlandi!</b>\n"
-            f"Natija: <b>{score} / {total}</b>\n"
-            f"Sarflangan vaqt: <b>{elapsed} soniya</b>\n\n"
-            f"Yangi test uchun matn, rasm yoki fayl yuboring.",
+            f"🏁 <b>Test yakunlandi!</b>\nNatija: <b>{score} / {total}</b>\nVaqt: <b>{elapsed}s</b>",
             parse_mode="HTML",
         )
         return
 
     if kind == "duel_c":
-        db_exec(
-            "UPDATE duels SET creator_score = ?, creator_time = ? WHERE id = ?",
-            (score, elapsed, run_id),
-        )
+        db_exec("UPDATE duels SET creator_score = ?, creator_time = ? WHERE id = ?", (score, elapsed, run_id))
     else:
-        db_exec(
-            "UPDATE duels SET opponent_score = ?, opponent_time = ? WHERE id = ?",
-            (score, elapsed, run_id),
-        )
+        db_exec("UPDATE duels SET opponent_score = ?, opponent_time = ? WHERE id = ?", (score, elapsed, run_id))
 
     d_row = db_exec(
-        """
-        SELECT creator_id, opponent_id, creator_score, creator_time, opponent_score, opponent_time
-        FROM duels WHERE id = ?
-        """,
+        "SELECT creator_id, opponent_id, creator_score, creator_time, opponent_score, opponent_time FROM duels WHERE id = ?",
         (run_id,),
         fetchone=True,
     )
     if not d_row:
         return
-
     c_id, o_id, c_score, c_time, o_score, o_time = d_row
     if c_score is None or o_score is None:
         await bot.send_message(
             user_id,
-            f"✅ Sizning natijangiz: <b>{score} / {total}</b> ({elapsed}s).\n"
-            f"Raqibingiz tugatishini kutyapmiz — natija avtomatik chiqadi!",
+            f"✅ Natijangiz: <b>{score}/{total}</b> ({elapsed}s). Raqibingiz tugatishini kutyapmiz!",
             parse_mode="HTML",
         )
         return
 
-    participants = [
-        (c_id, c_score, c_time or 9999.0),
-        (o_id, o_score, o_time or 9999.0),
-    ]
-    participants.sort(key=lambda x: (-x[1], x[2]))
-
-    first_id, first_score, first_time = participants[0]
-    second_id, second_score, second_time = participants[1]
-
-    if first_score == second_score and first_time == second_time:
+    participants = sorted(
+        [(c_id, c_score, c_time or 9999.0), (o_id, o_score, o_time or 9999.0)],
+        key=lambda x: (-x[1], x[2]),
+    )
+    p1, p2 = participants[0], participants[1]
+    if p1[1] == p2[1] and p1[2] == p2[2]:
         summary = (
-            f"🤝 <b>Durang!</b>\n\n"
-            f"1-o‘rin: {user_label(first_id)} — <b>{first_score}/{total}</b> ({first_time}s)\n"
-            f"1-o‘rin: {user_label(second_id)} — <b>{second_score}/{total}</b> ({second_time}s)"
+            f"🤝 <b>Durang!</b>\n"
+            f"1-o‘rin: {user_label(p1[0])} — <b>{p1[1]}/{total}</b> ({p1[2]}s)\n"
+            f"1-o‘rin: {user_label(p2[0])} — <b>{p2[1]}/{total}</b> ({p2[2]}s)"
         )
     else:
         summary = (
-            f"🏆 <b>Duel natijalari!</b>\n\n"
-            f"🥇 <b>1-o‘rin:</b> {user_label(first_id)} — <b>{first_score}/{total}</b> ({first_time}s)\n"
-            f"🥈 <b>2-o‘rin:</b> {user_label(second_id)} — <b>{second_score}/{total}</b> ({second_time}s)"
+            f"🏆 <b>Duel natijalari!</b>\n"
+            f"🥇 <b>1-o‘rin:</b> {user_label(p1[0])} — <b>{p1[1]}/{total}</b> ({p1[2]}s)\n"
+            f"🥈 <b>2-o‘rin:</b> {user_label(p2[0])} — <b>{p2[1]}/{total}</b> ({p2[2]}s)"
         )
-
     for uid in (c_id, o_id):
         if uid:
             try:
