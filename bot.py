@@ -20,7 +20,7 @@ from pypdf import PdfReader
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash-lite")
 DB_PATH = os.environ.get("DB_PATH", "quiz_duel.db")
 
 CHANNEL_ID_RAW = os.environ.get("REQUIRED_CHANNEL_ID", "5690919505").strip()
